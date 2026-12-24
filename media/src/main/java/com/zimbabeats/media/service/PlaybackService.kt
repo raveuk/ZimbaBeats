@@ -90,7 +90,7 @@ class PlaybackService : MediaLibraryService() {
         // Simple HTTP data source - streams are pre-resolved by MusicPlaybackManager
         // for the in-app playback path.
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version")
+            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .setDefaultRequestProperties(mapOf(
                 "Accept" to "*/*",
                 "Accept-Language" to "en-US,en;q=0.9",
@@ -102,10 +102,10 @@ class PlaybackService : MediaLibraryService() {
             .setAllowCrossProtocolRedirects(true)
 
         // Resolve zimba://track/$videoId URIs (from Android Auto selections) to the
-        // real HTTPS stream on demand. HTTP(S) URIs coming from the in-app path pass
-        // through unchanged.
+        // real HTTPS stream on demand and safely chunk long HTTP/HTTPS requests.
+        val chunkLength = 10 * 512 * 1024L // 5 MiB chunking threshold
         val resolvingDataSourceFactory = ResolvingDataSource.Factory(httpDataSourceFactory) { dataSpec ->
-            if (dataSpec.uri.scheme == AutoContentProvider.AUTO_URI_SCHEME) {
+            val specToUse = if (dataSpec.uri.scheme == AutoContentProvider.AUTO_URI_SCHEME) {
                 val videoId = dataSpec.uri.lastPathSegment
                 if (videoId.isNullOrEmpty()) {
                     Log.w(TAG, "Auto URI missing videoId: ${dataSpec.uri}")
@@ -125,6 +125,18 @@ class PlaybackService : MediaLibraryService() {
                 }
             } else {
                 dataSpec
+            }
+
+            // Apply safe subrange chunking for HTTP/HTTPS requests to prevent 416 errors on audio files
+            val scheme = specToUse.uri.scheme
+            if (scheme == "http" || scheme == "https") {
+                if (specToUse.length == C.LENGTH_UNSET.toLong() || specToUse.length > chunkLength) {
+                    specToUse.subrange(0L, chunkLength)
+                } else {
+                    specToUse
+                }
+            } else {
+                specToUse
             }
         }
 

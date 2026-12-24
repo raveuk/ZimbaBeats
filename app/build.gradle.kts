@@ -40,8 +40,8 @@ android {
         applicationId = "com.zimbabeats"
         minSdk = 24
         targetSdk = 37
-        versionCode = 97
-        versionName = "1.0.97"
+        versionCode = 98
+        versionName = "1.0.98"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
