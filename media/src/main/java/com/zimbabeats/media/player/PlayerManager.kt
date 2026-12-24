@@ -132,11 +132,10 @@ object PlayerManager {
         // Create data source factory
         // Timeouts increased to 30s for slow mobile networks (based on SimpMusic)
         val dataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("com.google.android.youtube/21.03.36 (Linux; U; Android 14) gzip")
+            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .setDefaultRequestProperties(mapOf(
-                "Accept-Language" to "en-US,en;q=0.9",
                 "Accept" to "*/*",
-                "Accept-Encoding" to "gzip, deflate",
+                "Accept-Language" to "en-US,en;q=0.9",
                 "Origin" to "https://www.youtube.com",
                 "Referer" to "https://www.youtube.com/"
             ))

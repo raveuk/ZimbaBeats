@@ -176,11 +176,12 @@ class ZimbaBeatsPlayer(private val context: Context) {
             // This matches the ANDROID_MUSIC client used to get the stream URLs
             // Timeouts increased to 30s for slow mobile networks (based on SimpMusic)
             val networkDataSourceFactory = DefaultHttpDataSource.Factory()
-                .setUserAgent("com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip")
+                .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
                 .setDefaultRequestProperties(mapOf(
                     "Accept" to "*/*",
-                    "Accept-Encoding" to "gzip, deflate",
-                    "Accept-Language" to "en-US,en;q=0.9"
+                    "Accept-Language" to "en-US,en;q=0.9",
+                    "Origin" to "https://www.youtube.com",
+                    "Referer" to "https://www.youtube.com/"
                 ))
                 .setConnectTimeoutMs(30000)
                 .setReadTimeoutMs(30000)
@@ -226,11 +227,12 @@ class ZimbaBeatsPlayer(private val context: Context) {
         // Create data source factory with Android YouTube Music headers
         // Timeouts increased to 30s for slow mobile networks (based on SimpMusic)
         val dataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip")
+            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .setDefaultRequestProperties(mapOf(
                 "Accept" to "*/*",
-                "Accept-Encoding" to "gzip, deflate",
-                "Accept-Language" to "en-US,en;q=0.9"
+                "Accept-Language" to "en-US,en;q=0.9",
+                "Origin" to "https://www.youtube.com",
+                "Referer" to "https://www.youtube.com/"
             ))
             .setConnectTimeoutMs(30000)
             .setReadTimeoutMs(30000)
