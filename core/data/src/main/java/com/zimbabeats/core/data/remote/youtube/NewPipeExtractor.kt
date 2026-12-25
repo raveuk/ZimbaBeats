@@ -409,14 +409,18 @@ class NewPipeStreamExtractor(private val context: Context) {
 
             if (bestVideoOnly != null && !bestVideoOnly.content.isNullOrEmpty()) {
                 val resolution = bestVideoOnly.resolution ?: "unknown"
-                Log.d(TAG, "Using video-only stream: $resolution with separate audio")
+                Log.d(
+                    TAG,
+                    "Using video-only stream: $resolution (${bestVideoOnly.format?.name}) " +
+                        "with separate audio: ${bestAudio?.format?.name} (${bestAudio?.averageBitrate}kbps)"
+                )
 
                 val thumbnailUrl = streamInfo.thumbnails.firstOrNull()?.url
                     ?: "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
 
                 return VideoExtractionResult(
                     videoUrl = bestVideoOnly.content,
-                    audioUrl = bestAudio?.content, // May need separate audio track
+                    audioUrl = bestAudio?.content, // Separate audio track merged by player
                     title = streamInfo.name ?: "Unknown Title",
                     uploaderName = streamInfo.uploaderName ?: "Unknown",
                     duration = streamInfo.duration,

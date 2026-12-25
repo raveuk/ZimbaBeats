@@ -43,7 +43,8 @@ data class QualityOption(
     val quality: String,
     val url: String,
     val format: String,
-    val isVideoOnly: Boolean
+    val isVideoOnly: Boolean,
+    val audioUrl: String? = null
 )
 
 enum class DownloadButtonState {
@@ -267,6 +268,16 @@ class VideoPlayerViewModel(
                     // HLS adaptive stream (fallback)
                     val hlsStream = streams.find { it.format == "hls" }
 
+                    // Adaptive video-only + best audio-only pair (fallback when combined/HLS unavailable)
+                    val videoOnlyStreams = streams
+                        .filter { it.isVideoOnly }
+                        .sortedByDescending { stream ->
+                            stream.quality.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 0
+                        }
+                    val bestAudioStream = streams
+                        .filter { !it.isVideoOnly && (it.quality.contains("kbps") || (it.height == 0 && it.audioCodec != null)) }
+                        .maxByOrNull { it.bitrate }
+
                     // Convert to QualityOption list (highest quality first)
                     val qualityOptions = mutableListOf<QualityOption>()
                     qualityOptions.addAll(combinedStreams.map { stream ->
@@ -277,6 +288,22 @@ class VideoPlayerViewModel(
                             isVideoOnly = stream.isVideoOnly
                         )
                     })
+                    if (bestAudioStream != null) {
+                        val existingQualities = combinedStreams.map { it.quality }.toSet()
+                        qualityOptions.addAll(
+                            videoOnlyStreams
+                                .filter { it.quality.removeSuffix(" (video-only)") !in existingQualities }
+                                .map { stream ->
+                                    QualityOption(
+                                        quality = stream.quality.removeSuffix(" (video-only)"),
+                                        url = stream.url,
+                                        format = stream.format,
+                                        isVideoOnly = true,
+                                        audioUrl = bestAudioStream.url
+                                    )
+                                }
+                        )
+                    }
                     hlsStream?.let {
                         qualityOptions.add(QualityOption(
                             quality = "Auto (HLS)",
@@ -287,35 +314,40 @@ class VideoPlayerViewModel(
                     }
 
                     // Select stream based on user preference
-                    val bestStream = if (maxQuality != null) {
+                    val playableOptions = qualityOptions.filter { it.format != "hls" }
+                    val bestOption = if (maxQuality != null) {
                         // User selected a specific quality - find best match at or below their preference
-                        combinedStreams.firstOrNull { stream ->
-                            val streamQuality = stream.quality.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 0
+                        playableOptions.firstOrNull { option ->
+                            val streamQuality = option.quality.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 0
                             streamQuality <= maxQuality
-                        } ?: combinedStreams.lastOrNull() ?: hlsStream
+                        } ?: playableOptions.lastOrNull() ?: qualityOptions.firstOrNull { it.format == "hls" }
                     } else {
-                        // Auto mode - use highest quality available
-                        combinedStreams.firstOrNull() ?: hlsStream
+                        // Auto mode - prefer highest quality available (combined first, then paired adaptive, then HLS)
+                        playableOptions.firstOrNull() ?: qualityOptions.firstOrNull { it.format == "hls" }
                     }
 
-                    Log.d(TAG, "Available qualities: ${combinedStreams.map { it.quality }}")
-                    Log.d(TAG, "Selected quality: ${bestStream?.quality ?: "none"} (preference: $preferredQualitySetting)")
+                    Log.d(TAG, "Available qualities: ${qualityOptions.map { it.quality }}")
+                    Log.d(TAG, "Selected quality: ${bestOption?.quality ?: "none"} (preference: $preferredQualitySetting)")
 
-                    if (bestStream != null) {
-                        Log.d(TAG, "Using stream: ${bestStream.quality} - ${bestStream.format}")
-                        Log.d(TAG, "Stream URL: ${bestStream.url.take(200)}...")
+                    if (bestOption != null) {
+                        Log.d(TAG, "Using stream: ${bestOption.quality} - ${bestOption.format} (separateAudio=${bestOption.audioUrl != null})")
+                        Log.d(TAG, "Stream URL: ${bestOption.url.take(200)}...")
                         Log.d(TAG, "Available qualities: ${qualityOptions.map { it.quality }}")
 
                         _uiState.value = _uiState.value.copy(
-                            streamUrl = bestStream.url,
+                            streamUrl = bestOption.url,
                             availableQualities = qualityOptions,
-                            currentQuality = if (hlsStream != null) "Auto (HLS)" else bestStream.quality,
+                            currentQuality = bestOption.quality,
                             isLoading = false,
                             isPlayingOffline = false
                         )
 
-                        player.playVideo(bestStream.url, video.title)
-                        if (bestStream.format != "hls") {
+                        if (!bestOption.audioUrl.isNullOrEmpty()) {
+                            player.playVideoWithSeparateAudio(bestOption.url, bestOption.audioUrl, video.title)
+                        } else {
+                            player.playVideo(bestOption.url, video.title)
+                        }
+                        if (bestOption.format != "hls") {
                             restoreSavedProgress(videoId)
                         }
                         startWatchSession(videoId)
@@ -331,7 +363,8 @@ class VideoPlayerViewModel(
                         try {
                             val newPipeResult = newPipeExtractor.extractVideoStream(videoId)
                             if (newPipeResult != null) {
-                                Log.d(TAG, "NewPipe extracted VIDEO stream: ${newPipeResult.quality} - ${newPipeResult.videoUrl.take(100)}...")
+                                val hasSeparateAudio = !newPipeResult.audioUrl.isNullOrEmpty()
+                                Log.d(TAG, "NewPipe extracted VIDEO stream: ${newPipeResult.quality} (separateAudio=$hasSeparateAudio) - ${newPipeResult.videoUrl.take(100)}...")
                                 _uiState.value = _uiState.value.copy(
                                     streamUrl = newPipeResult.videoUrl,
                                     availableQualities = listOf(
@@ -339,14 +372,23 @@ class VideoPlayerViewModel(
                                             quality = "${newPipeResult.quality} (NewPipe)",
                                             url = newPipeResult.videoUrl,
                                             format = "video",
-                                            isVideoOnly = false
+                                            isVideoOnly = hasSeparateAudio,
+                                            audioUrl = newPipeResult.audioUrl
                                         )
                                     ),
                                     currentQuality = "${newPipeResult.quality} (NewPipe)",
                                     isLoading = false,
                                     isPlayingOffline = false
                                 )
-                                player.playVideo(newPipeResult.videoUrl, video.title)
+                                if (hasSeparateAudio) {
+                                    player.playVideoWithSeparateAudio(
+                                        videoUrl = newPipeResult.videoUrl,
+                                        audioUrl = newPipeResult.audioUrl!!,
+                                        title = video.title
+                                    )
+                                } else {
+                                    player.playVideo(newPipeResult.videoUrl, video.title)
+                                }
                                 restoreSavedProgress(videoId)
                                 startWatchSession(videoId)
                                 saveWatchHistoryNow()
@@ -651,8 +693,12 @@ class VideoPlayerViewModel(
             showQualitySelector = false
         )
 
-        // Switch stream in player
-        player.playVideo(qualityOption.url, video.title)
+        // Switch stream in player (preserving separate audio if adaptive stream)
+        if (!qualityOption.audioUrl.isNullOrEmpty()) {
+            player.playVideoWithSeparateAudio(qualityOption.url, qualityOption.audioUrl, video.title)
+        } else {
+            player.playVideo(qualityOption.url, video.title)
+        }
 
         // Restore playback position
         player.seekTo(currentPosition)

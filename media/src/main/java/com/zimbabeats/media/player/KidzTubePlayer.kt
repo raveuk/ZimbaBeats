@@ -3,8 +3,11 @@
 import android.content.Context
 import android.media.audiofx.LoudnessEnhancer
 import android.util.Log
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -60,8 +63,15 @@ class ZimbaBeatsPlayer(private val context: Context) {
             }
         }
 
+    private val audioAttributes = AudioAttributes.Builder()
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .setUsage(C.USAGE_MEDIA)
+        .build()
+
     private val exoPlayer: ExoPlayer = ExoPlayer.Builder(context, renderersFactory)
         .setLoadControl(loadControl)
+        .setAudioAttributes(audioAttributes, true)
+        .setHandleAudioBecomingNoisy(true)
         .setSeekBackIncrementMs(10_000) // 10 seconds
         .setSeekForwardIncrementMs(10_000) // 10 seconds
         .build()
@@ -144,6 +154,12 @@ class ZimbaBeatsPlayer(private val context: Context) {
                 val pos = newPosition.positionMs.coerceAtLeast(0)
                 Log.v(TAG, "Position discontinuity (reason=$reason), new pos: ${pos}ms")
                 _playerState.value = _playerState.value.copy(currentPosition = pos)
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                val hasAudio = tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
+                val hasVideo = tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
+                Log.d(TAG, "Tracks changed: hasVideo=$hasVideo, hasAudio=$hasAudio, groups=${tracks.groups.size}")
             }
         })
     }
@@ -238,8 +254,15 @@ class ZimbaBeatsPlayer(private val context: Context) {
             .setReadTimeoutMs(30000)
             .setAllowCrossProtocolRedirects(true)
 
-        // Create video media source
-        val videoItem = MediaItem.fromUri(videoUrl)
+        // Create video media source with metadata
+        val videoItem = MediaItem.Builder()
+            .setUri(videoUrl)
+            .setMediaMetadata(
+                androidx.media3.common.MediaMetadata.Builder()
+                    .setTitle(title)
+                    .build()
+            )
+            .build()
         val videoSource: MediaSource = ProgressiveMediaSource.Factory(dataSourceFactory)
             .createMediaSource(videoItem)
 
@@ -248,10 +271,18 @@ class ZimbaBeatsPlayer(private val context: Context) {
         val audioSource: MediaSource = ProgressiveMediaSource.Factory(dataSourceFactory)
             .createMediaSource(audioItem)
 
-        // Merge video and audio sources
-        val mergedSource = MergingMediaSource(videoSource, audioSource)
+        // Merge video and audio sources with timestamp alignment and duration clipping
+        // so slight duration differences between YouTube adaptive video and audio tracks
+        // don't cause desync or stall at end of playback.
+        val mergedSource = MergingMediaSource(
+            /* adjustPeriodTimeOffsets = */ true,
+            /* clipDurations = */ true,
+            videoSource,
+            audioSource
+        )
 
         exoPlayer.setMediaSource(mergedSource)
+        exoPlayer.volume = 1.0f // Ensure volume is at max
         exoPlayer.playWhenReady = true
         exoPlayer.prepare()
         exoPlayer.play()  // Explicit play call to ensure autoplay
@@ -261,7 +292,7 @@ class ZimbaBeatsPlayer(private val context: Context) {
             currentVideoUrl = videoUrl
         )
 
-        Log.d(TAG, "Dual-stream playback started with autoplay")
+        Log.d(TAG, "Dual-stream playback started with autoplay, volume: ${exoPlayer.volume}")
     }
 
     fun play() {
