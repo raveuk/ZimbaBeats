@@ -18,6 +18,8 @@ class InnertubeClient(private val httpClient: HttpClient) {
     companion object {
         private const val TAG = "InnertubeClient"
         private const val INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player"
+        private const val INNERTUBE_GOOGLEAPIS_PLAYER_URL = "https://youtubei.googleapis.com/youtubei/v1/player"
+        private const val INNERTUBE_VISITOR_ID_URL = "https://www.youtube.com/youtubei/v1/visitor_id"
         private const val INNERTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search"
         // Search pagination caps: stop after this many results or pages, whichever comes first.
         private const val MAX_SEARCH_RESULTS = 200
@@ -25,16 +27,29 @@ class InnertubeClient(private val httpClient: HttpClient) {
         private const val SUGGEST_URL = "https://suggestqueries-clients6.youtube.com/complete/search"
         private const val INNERTUBE_KEY = "" // Set via local.properties
 
-        // Updated to match YouTubeClient.ANDROID (yt-dlp INNERTUBE_CLIENTS)
-        private const val PLAYER_CLIENT_NAME = "ANDROID"
-        private const val PLAYER_CLIENT_VERSION = "21.26.364"
-        private const val ANDROID_SDK_VERSION = 30
-        private const val ANDROID_OS_VERSION = "11"
-        private const val ANDROID_USER_AGENT = "com.google.android.youtube/$PLAYER_CLIENT_VERSION (Linux; U; Android $ANDROID_OS_VERSION) gzip"
+        // Primary player client: VISIONOS returns direct, non-SABR, non-PoToken-gated
+        // adaptive video (avc1/vp9) + audio (mp4a/opus) + HLS URLs that stream cleanly
+        // past 2MB without HTTP 403 when supplied with a fresh visitorData token.
+        private const val VISIONOS_CLIENT_NAME = "VISIONOS"
+        private const val VISIONOS_CLIENT_VERSION = "0.1"
+        private const val VISIONOS_USER_AGENT =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
 
+        // Fallback 1: ANDROID_VR (Oculus Quest) returns progressive combined streams (itag 18)
+        // that stream past 2MB without HTTP 403 when supplied with visitorData.
+        private const val ANDROID_VR_CLIENT_NAME = "ANDROID_VR"
+        private const val ANDROID_VR_CLIENT_VERSION = "1.65.10"
+        private const val ANDROID_VR_USER_AGENT =
+            "com.google.android.apps.youtube.vr.oculus/$ANDROID_VR_CLIENT_VERSION (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
+        // Fallback 2: IOS 21.02.3 for videos/live streams unavailable on VISIONOS/ANDROID_VR
         private const val IOS_CLIENT_NAME = "IOS"
-        private const val IOS_CLIENT_VERSION = "19.45.4"
-        private const val IOS_USER_AGENT = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
+        private const val IOS_CLIENT_VERSION = "21.02.3"
+        private const val IOS_USER_AGENT =
+            "com.google.ios.youtube/$IOS_CLIENT_VERSION (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+
+        // Cache visitorData for 30 minutes to avoid redundant /visitor_id round-trips
+        private const val VISITOR_DATA_TTL_MS = 30 * 60 * 1000L
 
         // Use WEB client for search (WEB_KIDS no longer works - returns 400 errors)
         // Safety mode is controlled via user.enableSafetyMode in context
@@ -43,10 +58,82 @@ class InnertubeClient(private val httpClient: HttpClient) {
         private const val SEARCH_CLIENT_VERSION = "2.20250312.04.00"
     }
 
+    private enum class PlayerClient {
+        VISIONOS,
+        ANDROID_VR,
+        IOS
+    }
+
+    private data class PlayerFetchResult(
+        val streams: List<StreamUrl>,
+        val playabilityStatus: String?
+    )
+
     // Flag to enable kid-safe mode
     var kidSafeModeEnabled: Boolean = false
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    @Volatile
+    private var cachedVisitorData: String? = null
+
+    @Volatile
+    private var visitorDataFetchedAtMs: Long = 0L
+
+    private fun generateCpn(): String {
+        val chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+        return buildString(16) {
+            repeat(16) {
+                append(chars[kotlin.random.Random.nextInt(chars.length)])
+            }
+        }
+    }
+
+    /**
+     * Fetch (or return cached) YouTube visitorData via /youtubei/v1/visitor_id.
+     * Required by VISIONOS and ANDROID_VR player endpoints to avoid UNPLAYABLE / LOGIN_REQUIRED.
+     */
+    private suspend fun getOrFetchVisitorData(forceRefresh: Boolean = false): String? {
+        val now = System.currentTimeMillis()
+        val existing = cachedVisitorData
+        if (!forceRefresh && !existing.isNullOrBlank() && (now - visitorDataFetchedAtMs) < VISITOR_DATA_TTL_MS) {
+            return existing
+        }
+
+        return try {
+            val requestBody = buildJsonObject {
+                putJsonObject("context") {
+                    putJsonObject("client") {
+                        put("clientName", SEARCH_CLIENT_NAME)
+                        put("clientVersion", SEARCH_CLIENT_VERSION)
+                        put("hl", "en")
+                        put("gl", "US")
+                    }
+                }
+            }
+
+            val response: String = httpClient.post("$INNERTUBE_VISITOR_ID_URL?prettyPrint=false") {
+                contentType(ContentType.Application.Json)
+                setBody(requestBody.toString())
+            }.bodyAsText()
+
+            val vd = json.parseToJsonElement(response).jsonObject["responseContext"]
+                ?.jsonObject?.get("visitorData")?.jsonPrimitive?.contentOrNull
+
+            if (!vd.isNullOrBlank()) {
+                cachedVisitorData = vd
+                visitorDataFetchedAtMs = System.currentTimeMillis()
+                Log.d(TAG, "Fetched fresh visitorData: ${vd.take(24)}...")
+                vd
+            } else {
+                Log.w(TAG, "visitor_id response did not contain visitorData")
+                existing
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to fetch visitorData: ${e.message}")
+            existing
+        }
+    }
 
     /**
      * Fast targeted extraction of JSON objects assigned to `"$key": { ... }` inside a large
@@ -115,68 +202,130 @@ class InnertubeClient(private val httpClient: HttpClient) {
 
     /**
      * Extract stream URLs for a video using Innertube API.
-     * Tries ANDROID (21.26.364, works for both VOD and live HLS) and falls back to IOS (19.45.4).
+     *
+     * Client fallback chain:
+     * 1. VISIONOS 0.1 (+ visitorData): returns full 144p-2160p direct video+audio + HLS with
+     *    no PoToken requirement and HTTP 206 through the end of the file.
+     * 2. ANDROID_VR 1.65.10 (+ visitorData): returns combined 360p MP4 (itag 18) + HLS without 403.
+     * 3. IOS 21.02.3 (+ visitorData): final fallback for edge-case/live videos.
      */
     suspend fun getStreamUrls(videoId: String): List<StreamUrl> = withContext(Dispatchers.IO) {
-        val androidStreams = fetchStreamUrlsWithClient(videoId, useIos = false)
-        if (androidStreams.isNotEmpty()) return@withContext androidStreams
+        var visitorData = getOrFetchVisitorData(forceRefresh = false)
 
-        Log.d(TAG, "ANDROID client returned 0 streams for $videoId, trying IOS fallback...")
-        fetchStreamUrlsWithClient(videoId, useIos = true)
+        // 1. Primary: VISIONOS 0.1
+        var visionResult = fetchStreamUrlsWithClient(videoId, PlayerClient.VISIONOS, visitorData)
+        if (visionResult.streams.isNotEmpty()) return@withContext visionResult.streams
+
+        // If cached visitorData was rejected, refresh once and retry VISIONOS
+        if (visionResult.playabilityStatus == "UNPLAYABLE" || visionResult.playabilityStatus == "LOGIN_REQUIRED") {
+            Log.d(TAG, "VISIONOS returned ${visionResult.playabilityStatus} for $videoId, refreshing visitorData...")
+            visitorData = getOrFetchVisitorData(forceRefresh = true)
+            visionResult = fetchStreamUrlsWithClient(videoId, PlayerClient.VISIONOS, visitorData)
+            if (visionResult.streams.isNotEmpty()) return@withContext visionResult.streams
+        }
+
+        // 2. Fallback 1: ANDROID_VR (prefer combined/HLS formats which don't 403 mid-stream)
+        Log.d(TAG, "VISIONOS returned 0 streams for $videoId, trying ANDROID_VR fallback...")
+        val vrResult = fetchStreamUrlsWithClient(videoId, PlayerClient.ANDROID_VR, visitorData)
+        if (vrResult.streams.isNotEmpty()) return@withContext vrResult.streams
+
+        // 3. Fallback 2: IOS 21.02.3
+        Log.d(TAG, "ANDROID_VR returned 0 streams for $videoId, trying IOS fallback...")
+        fetchStreamUrlsWithClient(videoId, PlayerClient.IOS, visitorData).streams
     }
 
-    private suspend fun fetchStreamUrlsWithClient(videoId: String, useIos: Boolean): List<StreamUrl> {
+    private suspend fun fetchStreamUrlsWithClient(
+        videoId: String,
+        client: PlayerClient,
+        visitorData: String?
+    ): PlayerFetchResult {
         return try {
-            val clientLabel = if (useIos) IOS_CLIENT_NAME else PLAYER_CLIENT_NAME
+            val clientLabel = client.name
             Log.d(TAG, "Fetching stream URLs for video: $videoId (client=$clientLabel)")
 
             val requestBody = buildJsonObject {
                 putJsonObject("context") {
                     putJsonObject("client") {
-                        if (useIos) {
-                            put("clientName", IOS_CLIENT_NAME)
-                            put("clientVersion", IOS_CLIENT_VERSION)
-                            put("deviceMake", "Apple")
-                            put("deviceModel", "iPhone16,2")
-                            put("osName", "iPhone")
-                            put("osVersion", "17.5.1.21F90")
-                            put("userAgent", IOS_USER_AGENT)
-                            put("hl", "en")
-                            put("gl", "US")
-                        } else {
-                            put("clientName", PLAYER_CLIENT_NAME)
-                            put("clientVersion", PLAYER_CLIENT_VERSION)
-                            put("androidSdkVersion", ANDROID_SDK_VERSION)
-                            put("osVersion", ANDROID_OS_VERSION)
-                            put("osName", "Android")
-                            put("userAgent", ANDROID_USER_AGENT)
-                            put("hl", "en")
-                            put("gl", "US")
+                        when (client) {
+                            PlayerClient.VISIONOS -> {
+                                put("clientName", VISIONOS_CLIENT_NAME)
+                                put("clientVersion", VISIONOS_CLIENT_VERSION)
+                                put("deviceMake", "Apple")
+                                put("deviceModel", "RealityDevice14,1")
+                                put("osName", "visionOS")
+                                put("osVersion", "1.3.21O771")
+                                put("hl", "en")
+                                put("gl", "US")
+                                visitorData?.let { put("visitorData", it) }
+                            }
+                            PlayerClient.ANDROID_VR -> {
+                                put("clientName", ANDROID_VR_CLIENT_NAME)
+                                put("clientVersion", ANDROID_VR_CLIENT_VERSION)
+                                put("deviceMake", "Oculus")
+                                put("deviceModel", "Quest 3")
+                                put("clientScreen", "WATCH")
+                                put("platform", "MOBILE")
+                                put("osName", "Android")
+                                put("osVersion", "12L")
+                                put("androidSdkVersion", 32)
+                                put("hl", "en")
+                                put("gl", "US")
+                                put("utcOffsetMinutes", 0)
+                                visitorData?.let { put("visitorData", it) }
+                            }
+                            PlayerClient.IOS -> {
+                                put("clientName", IOS_CLIENT_NAME)
+                                put("clientVersion", IOS_CLIENT_VERSION)
+                                put("deviceMake", "Apple")
+                                put("deviceModel", "iPhone16,2")
+                                put("osName", "iPhone")
+                                put("osVersion", "18.3.2.22D82")
+                                put("userAgent", IOS_USER_AGENT)
+                                put("hl", "en")
+                                put("gl", "US")
+                                visitorData?.let { put("visitorData", it) }
+                            }
                         }
                     }
                 }
                 put("videoId", videoId)
+                put("cpn", generateCpn())
                 put("contentCheckOk", true)
                 put("racyCheckOk", true)
             }
 
-            val playerUrl = if (INNERTUBE_KEY.isNotEmpty()) {
-                "$INNERTUBE_PLAYER_URL?key=$INNERTUBE_KEY"
+            val baseUrl = if (client == PlayerClient.ANDROID_VR) {
+                INNERTUBE_GOOGLEAPIS_PLAYER_URL
             } else {
                 INNERTUBE_PLAYER_URL
+            }
+            val playerUrl = if (INNERTUBE_KEY.isNotEmpty()) {
+                "$baseUrl?key=$INNERTUBE_KEY&prettyPrint=false"
+            } else {
+                "$baseUrl?prettyPrint=false"
             }
 
             val response: String = httpClient.post(playerUrl) {
                 contentType(ContentType.Application.Json)
-                if (useIos) {
-                    header("User-Agent", IOS_USER_AGENT)
-                    header("X-YouTube-Client-Name", "5")
-                    header("X-YouTube-Client-Version", IOS_CLIENT_VERSION)
-                } else {
-                    header("User-Agent", ANDROID_USER_AGENT)
-                    header("X-YouTube-Client-Name", "3")
-                    header("X-YouTube-Client-Version", PLAYER_CLIENT_VERSION)
+                when (client) {
+                    PlayerClient.VISIONOS -> {
+                        header("User-Agent", VISIONOS_USER_AGENT)
+                        header("X-YouTube-Client-Name", "101")
+                        header("X-YouTube-Client-Version", VISIONOS_CLIENT_VERSION)
+                    }
+                    PlayerClient.ANDROID_VR -> {
+                        header("User-Agent", ANDROID_VR_USER_AGENT)
+                        header("X-Goog-Api-Format-Version", "2")
+                        header("X-YouTube-Client-Name", "28")
+                        header("X-YouTube-Client-Version", ANDROID_VR_CLIENT_VERSION)
+                    }
+                    PlayerClient.IOS -> {
+                        header("User-Agent", IOS_USER_AGENT)
+                        header("X-YouTube-Client-Name", "5")
+                        header("X-YouTube-Client-Version", IOS_CLIENT_VERSION)
+                    }
                 }
+                visitorData?.let { header("X-Goog-Visitor-Id", it) }
                 setBody(requestBody.toString())
             }.bodyAsText()
 
@@ -185,25 +334,26 @@ class InnertubeClient(private val httpClient: HttpClient) {
             val jsonElement = json.parseToJsonElement(response)
             val jsonObject = jsonElement.jsonObject
 
-            Log.d(TAG, "Response JSON keys: ${jsonObject.keys}")
-            Log.d(TAG, "Response preview: ${response.take(1000)}")
-
             // Check playability status
             val playabilityStatus = jsonObject["playabilityStatus"]?.jsonObject
             val status = playabilityStatus?.get("status")?.jsonPrimitive?.contentOrNull
             val reason = playabilityStatus?.get("reason")?.jsonPrimitive?.contentOrNull
-            Log.d(TAG, "Playability status: $status, reason: $reason")
+            Log.d(TAG, "Playability status ($clientLabel): $status, reason: $reason")
+
+            if (status != "OK") {
+                return PlayerFetchResult(emptyList(), status)
+            }
 
             val streamUrls = mutableListOf<StreamUrl>()
 
             // Extract streamingData
             val streamingData = jsonObject["streamingData"]?.jsonObject
-            Log.d(TAG, "streamingData found: ${streamingData != null}")
+            Log.d(TAG, "streamingData found ($clientLabel): ${streamingData != null}")
 
             streamingData?.let { data ->
-                Log.d(TAG, "streamingData keys: ${data.keys}")
+                Log.d(TAG, "streamingData keys ($clientLabel): ${data.keys}")
 
-                // Get HLS manifest URL (adaptive streaming - preferred)
+                // Get HLS manifest URL (adaptive streaming - preferred fallback / live)
                 data["hlsManifestUrl"]?.jsonPrimitive?.contentOrNull?.let { hlsUrl ->
                     streamUrls.add(
                         StreamUrl(
@@ -213,12 +363,12 @@ class InnertubeClient(private val httpClient: HttpClient) {
                             isVideoOnly = false
                         )
                     )
-                    Log.d(TAG, "Found HLS manifest URL")
+                    Log.d(TAG, "Found HLS manifest URL ($clientLabel)")
                 }
 
                 // Get regular formats (video + audio combined) - ALL qualities
                 val formats = data["formats"]?.jsonArray
-                Log.d(TAG, "formats array size: ${formats?.size ?: 0}")
+                Log.d(TAG, "formats array size ($clientLabel): ${formats?.size ?: 0}")
                 formats?.forEach { format ->
                     val formatObj = format.jsonObject
                     val url = formatObj["url"]?.jsonPrimitive?.contentOrNull
@@ -230,13 +380,12 @@ class InnertubeClient(private val httpClient: HttpClient) {
                         val mimeType = formatObj["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
                         val audioChannels = formatObj["audioChannels"]?.jsonPrimitive?.intOrNull
                         val hasAudio = audioChannels != null && audioChannels > 0
-                        val height = formatObj["height"]?.jsonPrimitive?.intOrNull ?: 0
+                        val rawWidth = formatObj["width"]?.jsonPrimitive?.intOrNull ?: 0
+                        val rawHeight = formatObj["height"]?.jsonPrimitive?.intOrNull ?: 0
+                        val effectiveHeight = if (rawWidth > 0 && rawHeight > 0) minOf(rawWidth, rawHeight) else rawHeight
                         val bitrate = formatObj["bitrate"]?.jsonPrimitive?.intOrNull ?: 0
                         val contentLength = formatObj["contentLength"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: -1L
                         val codec = extractCodecFromMime(mimeType)
-                        // Combined streams carry both tracks; codec string typically includes both,
-                        // but InnerTube only emits one codecs= attribute. Assume video codec for
-                        // anything that isn't a pure audio mimeType.
                         val isAudioOnlyMime = mimeType.startsWith("audio/")
 
                         streamUrls.add(
@@ -247,7 +396,7 @@ class InnertubeClient(private val httpClient: HttpClient) {
                                 isVideoOnly = !hasAudio,
                                 videoCodec = if (isAudioOnlyMime) null else codec,
                                 audioCodec = if (isAudioOnlyMime) codec else null,
-                                height = height,
+                                height = effectiveHeight,
                                 bitrate = bitrate,
                                 contentLength = contentLength
                             )
@@ -256,27 +405,49 @@ class InnertubeClient(private val httpClient: HttpClient) {
                     }
                 }
 
-                // Get adaptive formats - HIGH QUALITY video-only streams
-                val adaptiveFormats = data["adaptiveFormats"]?.jsonArray
-                Log.d(TAG, "adaptiveFormats array size: ${adaptiveFormats?.size ?: 0}")
+                // ANDROID_VR's adaptive audio URLs can return HTTP 403 past ~2MB without a PoToken,
+                // whereas its combined progressive formats (itag 18) and HLS stream cleanly.
+                // Skip ANDROID_VR adaptive-only streams when we already have a combined/HLS stream.
+                val includeAdaptive = client != PlayerClient.ANDROID_VR || streamUrls.isEmpty()
 
-                // Extract high quality VIDEO streams (video-only)
+                val adaptiveFormats = if (includeAdaptive) data["adaptiveFormats"]?.jsonArray else null
+                Log.d(TAG, "adaptiveFormats array size ($clientLabel): ${adaptiveFormats?.size ?: 0} (included=$includeAdaptive)")
+
+                // Extract VIDEO streams (video-only), preferring higher resolution and H.264 (avc1) over VP9/AV1
                 adaptiveFormats
                     ?.filter { format ->
                         val mimeType = format.jsonObject["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
                         mimeType.startsWith("video/")
                     }
-                    ?.sortedByDescending { format ->
-                        // Sort by quality: get height (e.g., 1080, 720, 480, etc.)
-                        format.jsonObject["height"]?.jsonPrimitive?.intOrNull ?: 0
-                    }
+                    ?.sortedWith(
+                        compareByDescending<JsonElement> { format ->
+                            val obj = format.jsonObject
+                            val w = obj["width"]?.jsonPrimitive?.intOrNull ?: 0
+                            val h = obj["height"]?.jsonPrimitive?.intOrNull ?: 0
+                            if (w > 0 && h > 0) minOf(w, h) else h
+                        }.thenByDescending { format ->
+                            val codec = extractCodecFromMime(
+                                format.jsonObject["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
+                            )
+                            when (codec) {
+                                "avc1" -> 3
+                                "vp9" -> 2
+                                "av01" -> 1
+                                else -> 0
+                            }
+                        }.thenByDescending { format ->
+                            format.jsonObject["bitrate"]?.jsonPrimitive?.intOrNull ?: 0
+                        }
+                    )
                     ?.forEach { videoFormat ->
                         val formatObj = videoFormat.jsonObject
                         val url = formatObj["url"]?.jsonPrimitive?.contentOrNull
 
                         if (url != null) {
-                            val height = formatObj["height"]?.jsonPrimitive?.intOrNull ?: 0
-                            val quality = formatObj["qualityLabel"]?.jsonPrimitive?.contentOrNull ?: "${height}p"
+                            val rawWidth = formatObj["width"]?.jsonPrimitive?.intOrNull ?: 0
+                            val rawHeight = formatObj["height"]?.jsonPrimitive?.intOrNull ?: 0
+                            val effectiveHeight = if (rawWidth > 0 && rawHeight > 0) minOf(rawWidth, rawHeight) else rawHeight
+                            val quality = formatObj["qualityLabel"]?.jsonPrimitive?.contentOrNull ?: "${effectiveHeight}p"
                             val mimeType = formatObj["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
                             val fps = formatObj["fps"]?.jsonPrimitive?.intOrNull ?: 30
                             val bitrate = formatObj["bitrate"]?.jsonPrimitive?.intOrNull ?: 0
@@ -291,7 +462,7 @@ class InnertubeClient(private val httpClient: HttpClient) {
                                     isVideoOnly = true,
                                     videoCodec = codec,
                                     audioCodec = null,
-                                    height = height,
+                                    height = effectiveHeight,
                                     bitrate = bitrate,
                                     contentLength = contentLength
                                 )
@@ -300,54 +471,80 @@ class InnertubeClient(private val httpClient: HttpClient) {
                         }
                     }
 
-                // Extract high quality AUDIO streams
-                adaptiveFormats
+                // Extract AUDIO streams: prefer default language track & non-DRC, keep top stream per codec
+                // (so both mp4a for DownloadManager MP4 transmux and opus for ExoPlayer are always available)
+                val audioCandidates = adaptiveFormats
                     ?.filter { format ->
-                        val mimeType = format.jsonObject["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
-                        mimeType.startsWith("audio/")
+                        val obj = format.jsonObject
+                        val mimeType = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
+                        mimeType.startsWith("audio/") && obj["url"]?.jsonPrimitive?.contentOrNull != null
                     }
-                    ?.sortedByDescending { format ->
-                        format.jsonObject["bitrate"]?.jsonPrimitive?.intOrNull ?: 0
-                    }
-                    ?.take(3) // Get top 3 audio streams
-                    ?.forEach { audioFormat ->
-                        val formatObj = audioFormat.jsonObject
-                        val url = formatObj["url"]?.jsonPrimitive?.contentOrNull
-
-                        if (url != null) {
-                            val bitrate = formatObj["bitrate"]?.jsonPrimitive?.intOrNull ?: 0
-                            val mimeType = formatObj["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
-                            val audioQuality = formatObj["audioQuality"]?.jsonPrimitive?.contentOrNull ?: "unknown"
-                            val contentLength = formatObj["contentLength"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: -1L
-                            val codec = extractCodecFromMime(mimeType)
-
-                            streamUrls.add(
-                                StreamUrl(
-                                    url = url,
-                                    quality = "${bitrate / 1000}kbps ($audioQuality)",
-                                    format = extractFormatFromMime(mimeType),
-                                    isVideoOnly = false,
-                                    videoCodec = null,
-                                    audioCodec = codec,
-                                    height = 0,
-                                    bitrate = bitrate,
-                                    contentLength = contentLength
-                                )
-                            )
-                            Log.d(TAG, "Added audio stream: ${bitrate / 1000}kbps, quality: $audioQuality, codec: $codec, size: $contentLength")
+                    ?.sortedWith(
+                        compareByDescending<JsonElement> { format ->
+                            val isDefault = format.jsonObject["audioTrack"]?.jsonObject
+                                ?.get("audioIsDefault")?.jsonPrimitive?.booleanOrNull
+                            if (isDefault != false) 1 else 0
+                        }.thenByDescending { format ->
+                            val isDrc = format.jsonObject["isDrc"]?.jsonPrimitive?.booleanOrNull == true
+                            if (!isDrc) 1 else 0
+                        }.thenByDescending { format ->
+                            format.jsonObject["bitrate"]?.jsonPrimitive?.intOrNull ?: 0
                         }
-                    }
+                    )
+                    .orEmpty()
 
-                Log.d(TAG, "Total streams found (video+audio): ${streamUrls.size}")
+                val selectedAudio = mutableListOf<JsonElement>()
+                val seenCodecs = mutableSetOf<String>()
+                // First pick the highest-ranked stream of each distinct audio codec (e.g. opus + mp4a)
+                for (audioFormat in audioCandidates) {
+                    val mimeType = audioFormat.jsonObject["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
+                    val codec = extractCodecFromMime(mimeType) ?: mimeType
+                    if (seenCodecs.add(codec)) {
+                        selectedAudio.add(audioFormat)
+                    }
+                }
+                // Fill up to 4 audio streams total with remaining highest-bitrate candidates
+                for (audioFormat in audioCandidates) {
+                    if (selectedAudio.size >= 4) break
+                    if (audioFormat !in selectedAudio) {
+                        selectedAudio.add(audioFormat)
+                    }
+                }
+
+                selectedAudio.forEach { audioFormat ->
+                    val formatObj = audioFormat.jsonObject
+                    val url = formatObj["url"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+                    val bitrate = formatObj["bitrate"]?.jsonPrimitive?.intOrNull ?: 0
+                    val mimeType = formatObj["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
+                    val audioQuality = formatObj["audioQuality"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+                    val contentLength = formatObj["contentLength"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: -1L
+                    val codec = extractCodecFromMime(mimeType)
+
+                    streamUrls.add(
+                        StreamUrl(
+                            url = url,
+                            quality = "${bitrate / 1000}kbps ($audioQuality)",
+                            format = extractFormatFromMime(mimeType),
+                            isVideoOnly = false,
+                            videoCodec = null,
+                            audioCodec = codec,
+                            height = 0,
+                            bitrate = bitrate,
+                            contentLength = contentLength
+                        )
+                    )
+                    Log.d(TAG, "Added audio stream: ${bitrate / 1000}kbps, quality: $audioQuality, codec: $codec, size: $contentLength")
+                }
+
+                Log.d(TAG, "Total streams found ($clientLabel): ${streamUrls.size}")
             }
 
-            Log.d(TAG, "Extracted ${streamUrls.size} stream URLs for $videoId")
-            streamUrls
+            Log.d(TAG, "Extracted ${streamUrls.size} stream URLs for $videoId ($clientLabel)")
+            PlayerFetchResult(streamUrls, status)
 
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to extract stream URLs for $videoId", e)
-            e.printStackTrace()
-            emptyList()
+            Log.e(TAG, "Failed to extract stream URLs for $videoId (client=${client.name})", e)
+            PlayerFetchResult(emptyList(), null)
         }
     }
 

@@ -31,11 +31,11 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep,includedescriptorclasses class com.example.kidztubeplayer.**$$serializer { *; }
--keepclassmembers class com.example.kidztubeplayer.** {
+-keep,includedescriptorclasses class com.zimbabeats.**$$serializer { *; }
+-keepclassmembers class com.zimbabeats.** {
     *** Companion;
 }
--keepclasseswithmembers class com.example.kidztubeplayer.** {
+-keepclasseswithmembers class com.zimbabeats.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
 
@@ -74,9 +74,15 @@
 -dontwarn coil3.**
 
 # Keep data classes
--keep class com.example.kidztubeplayer.core.domain.model.** { *; }
--keep class com.example.kidztubeplayer.core.data.local.entity.** { *; }
--keep class com.example.kidztubeplayer.core.data.remote.** { *; }
+-keep class com.zimbabeats.core.domain.model.** { *; }
+-keep class com.zimbabeats.core.data.local.entity.** { *; }
+-keep class com.zimbabeats.core.data.remote.** { *; }
+
+# Keep WebView @JavascriptInterface callbacks (BotGuard PoTokenWebView)
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.zimbabeats.core.data.remote.youtube.potoken.** { *; }
 
 # Keep ViewModels
 -keep class * extends androidx.lifecycle.ViewModel { *; }
@@ -107,3 +113,7 @@
 # Gson (used by NewPipe)
 -keep class com.google.gson.** { *; }
 -dontwarn com.google.gson.**
+
+# NanoJson (used by NewPipe Extractor for YouTube JSON parsing)
+-keep class com.grack.nanojson.** { *; }
+-dontwarn com.grack.nanojson.**

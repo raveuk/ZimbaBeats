@@ -5,6 +5,7 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.services.youtube.InnertubeClientRequestInfo
 import org.schabi.newpipe.extractor.services.youtube.PoTokenProvider
@@ -25,6 +26,8 @@ class PoTokenProviderImpl(private val context: Context) : PoTokenProvider {
 
     companion object {
         private const val TAG = "PoTokenProvider"
+        private const val BOTGUARD_INIT_TIMEOUT_MS = 20_000L
+        private const val POTOKEN_MINT_TIMEOUT_MS = 10_000L
     }
 
     private val lock = Any()
@@ -90,13 +93,17 @@ class PoTokenProviderImpl(private val context: Context) : PoTokenProvider {
                         // Close the old WebView before discarding it.
                         launch { it.close() }
                     }
-                    PoTokenWebView.newPoTokenGenerator(context)
+                    withTimeout(BOTGUARD_INIT_TIMEOUT_MS) {
+                        PoTokenWebView.newPoTokenGenerator(context)
+                    }
                 }
 
                 // The streaming poToken needs to be generated exactly once before generating any
                 // other (player) tokens.
                 webPoTokenStreamingPot = runBlocking(Dispatchers.Main.immediate) {
-                    webPoTokenGenerator!!.generatePoToken(webPoTokenVisitorData!!)
+                    withTimeout(POTOKEN_MINT_TIMEOUT_MS) {
+                        webPoTokenGenerator!!.generatePoToken(webPoTokenVisitorData!!)
+                    }
                 }
             }
 
@@ -104,7 +111,11 @@ class PoTokenProviderImpl(private val context: Context) : PoTokenProvider {
         }
 
         val playerPot = try {
-            runBlocking(Dispatchers.Main.immediate) { state.generator.generatePoToken(videoId) }
+            runBlocking(Dispatchers.Main.immediate) {
+                withTimeout(POTOKEN_MINT_TIMEOUT_MS) {
+                    state.generator.generatePoToken(videoId)
+                }
+            }
         } catch (e: Exception) {
             if (state.recreated) {
                 // already recreated once for this call, nothing more we can do

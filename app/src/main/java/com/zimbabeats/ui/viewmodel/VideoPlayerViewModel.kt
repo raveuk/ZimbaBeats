@@ -257,23 +257,42 @@ class VideoPlayerViewModel(
                     val preferredQualitySetting = appPreferences.getPreferredQuality()
                     Log.d(TAG, "User preferred quality: $preferredQualitySetting (max: ${maxQuality ?: "unlimited"})")
 
+                    // Helper to parse resolution height cleanly ("1080p60" -> 1080, not 108060)
+                    fun parseResolution(qualityLabel: String, fallbackHeight: Int = 0): Int {
+                        if (fallbackHeight > 0) return fallbackHeight
+                        return Regex("^(\\d+)").find(qualityLabel.trim())?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    }
+
+                    fun codecRank(codec: String?): Int = when (codec?.lowercase()) {
+                        "avc1" -> 3
+                        "vp9" -> 2
+                        "av01" -> 1
+                        else -> 0
+                    }
+
                     // Get combined video+audio streams (mp4/webm)
                     // Sorted by resolution - highest first (2160p > 1440p > 1080p > 720p > etc)
                     val combinedStreams = streams
                         .filter { !it.isVideoOnly && !it.quality.contains("kbps") && !it.quality.contains("video-only") && it.format != "hls" }
-                        .sortedByDescending { stream ->
-                            stream.quality.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 0
-                        }
+                        .sortedWith(
+                            compareByDescending<com.zimbabeats.core.data.remote.youtube.StreamUrl> {
+                                parseResolution(it.quality, it.height)
+                            }.thenByDescending { codecRank(it.videoCodec) }
+                        )
 
                     // HLS adaptive stream (fallback)
                     val hlsStream = streams.find { it.format == "hls" }
 
-                    // Adaptive video-only + best audio-only pair (fallback when combined/HLS unavailable)
+                    // Adaptive video-only + best audio-only pair (preferred H.264 avc1 over VP9/AV1 at each resolution)
                     val videoOnlyStreams = streams
                         .filter { it.isVideoOnly }
-                        .sortedByDescending { stream ->
-                            stream.quality.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 0
-                        }
+                        .sortedWith(
+                            compareByDescending<com.zimbabeats.core.data.remote.youtube.StreamUrl> {
+                                parseResolution(it.quality, it.height)
+                            }.thenByDescending { codecRank(it.videoCodec) }
+                                .thenByDescending { it.bitrate }
+                        )
+                        .distinctBy { it.quality.removeSuffix(" (video-only)") }
                     val bestAudioStream = streams
                         .filter { !it.isVideoOnly && (it.quality.contains("kbps") || (it.height == 0 && it.audioCodec != null)) }
                         .maxByOrNull { it.bitrate }
@@ -318,12 +337,16 @@ class VideoPlayerViewModel(
                     val bestOption = if (maxQuality != null) {
                         // User selected a specific quality - find best match at or below their preference
                         playableOptions.firstOrNull { option ->
-                            val streamQuality = option.quality.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 0
-                            streamQuality <= maxQuality
+                            val streamQuality = parseResolution(option.quality)
+                            streamQuality in 1..maxQuality
                         } ?: playableOptions.lastOrNull() ?: qualityOptions.firstOrNull { it.format == "hls" }
                     } else {
-                        // Auto mode - prefer highest quality available (combined first, then paired adaptive, then HLS)
-                        playableOptions.firstOrNull() ?: qualityOptions.firstOrNull { it.format == "hls" }
+                        // Auto mode - cap default to <= 1080p (avoids 4K VP9/AV1 decoder crashes on devices
+                        // whose hardware codecs only support up to 1080p); user can still pick 1440p/2160p manually
+                        playableOptions.firstOrNull { option ->
+                            val streamQuality = parseResolution(option.quality)
+                            streamQuality in 1..1080
+                        } ?: playableOptions.firstOrNull() ?: qualityOptions.firstOrNull { it.format == "hls" }
                     }
 
                     Log.d(TAG, "Available qualities: ${qualityOptions.map { it.quality }}")

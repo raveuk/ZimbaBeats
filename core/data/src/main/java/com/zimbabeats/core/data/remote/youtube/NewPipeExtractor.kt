@@ -39,10 +39,17 @@ class NewPipeStreamExtractor(private val context: Context) {
 
     companion object {
         private const val TAG = "NewPipeExtractor"
+        private val initLock = Any()
+        @Volatile
         private var isInitialized = false
 
         // User agent for web requests
         private const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+        private fun parseResolutionHeight(resolution: String?): Int {
+            if (resolution.isNullOrBlank()) return 0
+            return Regex("^(\\d+)").find(resolution.trim())?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        }
     }
 
     private val poTokenProvider = PoTokenProviderImpl(context)
@@ -107,22 +114,26 @@ class NewPipeStreamExtractor(private val context: Context) {
      */
     suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
         if (isInitialized) {
-            Log.d(TAG, "NewPipe Extractor already initialized")
             return@withContext true
         }
 
-        try {
-            Log.d(TAG, "Initializing NewPipe Extractor...")
-            NewPipe.init(OkHttpDownloader())
-            // Register a WebView/BotGuard-based PoToken provider so the WEB client's
-            // googlevideo.com stream URLs don't come back as HTTP 403.
-            YoutubeStreamExtractor.setPoTokenProvider(poTokenProvider)
-            isInitialized = true
-            Log.d(TAG, "NewPipe Extractor initialized successfully")
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize NewPipe Extractor", e)
-            false
+        synchronized(initLock) {
+            if (isInitialized) {
+                return@synchronized true
+            }
+            try {
+                Log.d(TAG, "Initializing NewPipe Extractor...")
+                NewPipe.init(OkHttpDownloader())
+                // Register a WebView/BotGuard-based PoToken provider so the WEB client's
+                // googlevideo.com stream URLs don't come back as HTTP 403.
+                YoutubeStreamExtractor.setPoTokenProvider(poTokenProvider)
+                isInitialized = true
+                Log.d(TAG, "NewPipe Extractor initialized successfully")
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to initialize NewPipe Extractor", e)
+                false
+            }
         }
     }
 
@@ -321,6 +332,10 @@ class NewPipeStreamExtractor(private val context: Context) {
             val service = NewPipe.getService(ServiceList.YouTube.serviceId) as YoutubeService
             val streamInfo = StreamInfo.getInfo(service, url)
 
+            if (streamInfo.errors.isNotEmpty()) {
+                streamInfo.errors.forEach { Log.w(TAG, "StreamInfo error for $videoId", it) }
+            }
+
             // Extract subtitle tracks
             val subtitlesList = try {
                 streamInfo.subtitles?.mapNotNull { subtitle ->
@@ -344,20 +359,21 @@ class NewPipeStreamExtractor(private val context: Context) {
             Log.d(TAG, "Found ${videoStreams?.size ?: 0} video streams (combined)")
 
             // Quality fallback chain for slow mobile networks (based on SimpMusic)
-            // Try: highest available → 480p → 360p → any available
+            // Try: highest <= 1080p MP4 -> highest available -> 480p -> 360p -> any available
             val filteredStreams = videoStreams?.filter { !it.content.isNullOrEmpty() }
 
             val bestCombined = filteredStreams?.let { streams ->
-                // First try to get the highest quality
                 val sortedByQuality = streams.sortedWith(
                     compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> {
-                        it.resolution?.replace(Regex("[^0-9]"), "")?.toIntOrNull() ?: 0
+                        val res = parseResolutionHeight(it.resolution)
+                        if (res in 1..1080) 1 else 0
+                    }.thenByDescending {
+                        parseResolutionHeight(it.resolution)
                     }.thenByDescending {
                         if (it.format?.name?.contains("MPEG", ignoreCase = true) == true) 1 else 0
                     }
                 )
 
-                // Quality fallback chain: try highest, then 480p, then 360p, then any
                 sortedByQuality.firstOrNull()
                     ?: streams.find { it.resolution?.contains("480") == true }
                     ?: streams.find { it.resolution?.contains("360") == true }
@@ -390,13 +406,19 @@ class NewPipeStreamExtractor(private val context: Context) {
 
             Log.d(TAG, "No combined streams, trying video-only (${videoOnlyStreams?.size ?: 0}) + audio (${audioStreams?.size ?: 0})")
 
-            // Quality fallback chain for video-only streams (slow mobile network support)
+            // Prefer <= 1080p MP4 (H.264) over 4K WebM (VP9/AV1) to avoid MediaCodecVideoRenderer decoding crashes
             val filteredVideoOnly = videoOnlyStreams?.filter { !it.content.isNullOrEmpty() }
             val bestVideoOnly = filteredVideoOnly?.let { streams ->
-                val sortedByQuality = streams.sortedByDescending {
-                    it.resolution?.replace(Regex("[^0-9]"), "")?.toIntOrNull() ?: 0
-                }
-                // Fallback chain: highest → 480p → 360p → any
+                val sortedByQuality = streams.sortedWith(
+                    compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> {
+                        val res = parseResolutionHeight(it.resolution)
+                        if (res in 1..1080) 1 else 0
+                    }.thenByDescending {
+                        parseResolutionHeight(it.resolution)
+                    }.thenByDescending {
+                        if (it.format?.name?.contains("MPEG", ignoreCase = true) == true) 1 else 0
+                    }
+                )
                 sortedByQuality.firstOrNull()
                     ?: streams.find { it.resolution?.contains("480") == true }
                     ?: streams.find { it.resolution?.contains("360") == true }
